@@ -57,9 +57,15 @@ function trialEndLabel() {
   return `${Number(day)}-${Number(month)}`;
 }
 
-// Salon texte dont le nom (sans emojis) vaut la clé, sinon commence par elle
+// Salons cités : texte, annonces ou forum (un salon converti en annonces
+// ne doit pas casser le lien)
+const GUIDE_TYPES = new Set([
+  ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum, ChannelType.GuildMedia,
+]);
+
+// Salon dont le nom (sans emojis) vaut la clé, sinon commence par elle
 function findGuideChannel(guild, key) {
-  const texts = guild.channels.cache.filter(c => c.type === ChannelType.GuildText);
+  const texts = guild.channels.cache.filter(c => GUIDE_TYPES.has(c.type));
   return texts.find(c => normalize(c.name) === key)
     ?? texts.find(c => normalize(c.name).startsWith(key))
     ?? null;
@@ -129,6 +135,7 @@ function buildMessage(guild, member, manager) {
   const [ceo1, ceo2] = findCeos(guild);
   const guides = GUIDE_CHANNELS.map(g => {
     const ch = findGuideChannel(guild, g.key);
+    if (!ch) console.warn(`[Onboarding] Salon « ${g.label} » introuvable (${guild.channels.cache.size} salons en cache)`);
     return `• ${ch ? `<#${ch.id}>` : `#${g.label}`} — ${g.desc}`;
   });
 
@@ -160,8 +167,14 @@ function buildMessage(guild, member, manager) {
 }
 
 // Crée (ou retrouve) le salon 1:1 et y poste le message
+// Recharge la liste des salons depuis Discord (le cache peut être incomplet)
+async function refreshChannels(guild) {
+  await guild.channels.fetch().catch(err => console.warn('[Onboarding] Salons non rechargés :', err.message));
+}
+
 async function onboard(member, { manager = undefined } = {}) {
   const guild = member.guild;
+  await refreshChannels(guild);
   const role = guild.roles.cache.find(r => r.name === ROLE_NAME);
   if (manager === undefined) manager = role ? await findManager(member, role) : null;
 
@@ -229,4 +242,4 @@ function register(client) {
   });
 }
 
-module.exports = { register, onboard, buildMessage, ROLE_NAME };
+module.exports = { register, onboard, buildMessage, refreshChannels, ROLE_NAME };

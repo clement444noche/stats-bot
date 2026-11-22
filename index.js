@@ -511,6 +511,7 @@ client.on(Events.MessageCreate, async (message) => {
   try {
     if (text.startsWith('!onboarding-apercu')) {
       const target = message.mentions.members.first() ?? message.member;
+      await onboarding.refreshChannels(message.guild);
       return await message.channel.send({
         content: onboarding.buildMessage(message.guild, target, message.member),
         allowedMentions: { parse: [] }, // aperçu : personne n'est notifié
