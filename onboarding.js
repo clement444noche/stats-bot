@@ -3,7 +3,10 @@
 //   Quand un manager donne le rôle « VA Insta » à quelqu'un :
 //   1. le bot crée son salon 1:1 « 🏁nom-JJ-MM » dans la catégorie
 //      « Canaux 1:1 VA (<manager>) » (format géré par les pastilles)
-//   2. il y poste le message de bienvenue (manager, CEO, salons à lire)
+//   2. il y poste le message de bienvenue : 3 étapes (lire les salons, créer
+//      le compte en 4G en s'enregistrant l'écran, envoyer la vidéo ici)
+//   3. dès que le VA envoie sa vidéo (ou un lien Drive…) dans ce salon, le bot
+//      répond avec le programme de warmup 24-48 h et prévient le manager
 // =============================================
 
 const {
@@ -18,7 +21,18 @@ const managerOf = cat => cat.name.match(/\(([^)]*)\)/)?.[1] ?? '';
 const FLAG = '🏁';
 const TRIAL_DAYS = 7;
 
-// Salons cités dans le message, dans l'ordre (clé = nom normalisé)
+// Salons cités dans le message, dans l'ordre (clé = nom normalisé).
+// Les salons « VA instagram » sont privés : le bot ne les voit pas forcément,
+// donc on cite leur identifiant (lien cliquable même sans accès du bot).
+// Surcharge possible : ONBOARDING_CHANNEL_IDS="sop:123,formation:456"
+const GUIDE_IDS = {
+  // REMPLIR: identifiants des salons
+};
+for (const pair of (process.env.ONBOARDING_CHANNEL_IDS || '').split(',')) {
+  const [k, id] = pair.split(':').map(x => x?.trim());
+  if (k && /^\d+$/.test(id ?? '')) GUIDE_IDS[k] = id;
+}
+
 const GUIDE_CHANNELS = [
   { key: 'sop', label: 'sop', desc: 'le fonctionnement de l\'agence et les consignes à respecter' },
   { key: 'formation', label: 'formation', desc: 'la formation pour bien démarrer' },
@@ -134,9 +148,9 @@ function findExistingChannel(guild, member) {
 function buildMessage(guild, member, manager) {
   const [ceo1, ceo2] = findCeos(guild);
   const guides = GUIDE_CHANNELS.map(g => {
-    const ch = findGuideChannel(guild, g.key);
-    if (!ch) console.warn(`[Onboarding] Salon « ${g.label} » introuvable (${guild.channels.cache.size} salons en cache)`);
-    return `• ${ch ? `<#${ch.id}>` : `#${g.label}`} — ${g.desc}`;
+    const id = GUIDE_IDS[g.key] ?? findGuideChannel(guild, g.key)?.id;
+    if (!id) console.warn(`[Onboarding] Salon « ${g.label} » introuvable (${guild.channels.cache.size} salons en cache)`);
+    return `• ${id ? `<#${id}>` : `#${g.label}`} — ${g.desc}`;
   });
 
   // Jamais de « je » : le VA pourrait croire que le bot est son manager
@@ -148,21 +162,28 @@ function buildMessage(guild, member, manager) {
   return [
     `Hey <@${member.id}> 👋`,
     '',
-    `Tout d'abord, bienvenue chez **${AGENCY}** ! 🤝`,
+    `Bienvenue chez **${AGENCY}** ! 🤝`,
     '',
     managerLine,
     `${ceo1} et ${ceo2} sont les CEO de l'agence.`,
-    'On est tous là pour t\'aider : au moindre souci, dis-le nous simplement.',
     '',
-    '📚 **Avant de commencer, prends le temps de lire :**',
+    `🎯 **${STEPS_MARK}**`,
+    '',
+    '**1️⃣ Lis ces salons, dans l\'ordre :**',
     ...guides,
     '',
-    '🚀 **La suite**',
-    `Une fois que tu as tout lu, préviens ${mgr} ici ✅ et vous passerez ensemble à la création de tes comptes.`,
+    '**2️⃣ Crée ton compte Instagram en 4G** 📱',
+    '• Coupe le **Wi-Fi** : la création se fait uniquement en 4G/5G, sans VPN',
+    '• **Lance l\'enregistrement d\'écran AVANT d\'ouvrir Instagram** et arrête-le seulement une fois le compte créé',
+    '• Au début de la vidéo, ouvre le centre de contrôle pour qu\'on voie que le Wi-Fi est coupé',
     '',
-    `❓ **Une question ?** N'hésite surtout pas à en parler à ${mgr}, il est là pour t'aider 💪`,
+    '**3️⃣ Envoie la vidéo ici** 🎥',
+    'Dépose l\'enregistrement d\'écran dans ce salon (trop lourd pour Discord ? envoie un lien Google Drive).',
+    'Dès que ta vidéo est reçue, tu recevras ici ton **programme de warmup** pour les 24 à 48 h suivantes.',
     '',
-    'Bienvenue dans l\'équipe et bonne intégration ! 🔥',
+    `❓ **Bloqué sur une étape ?** Écris-le ici, ${mgr} te répondra 💪`,
+    '',
+    'Bonne intégration ! 🔥',
   ].join('\n');
 }
 
@@ -219,10 +240,82 @@ async function onboard(member, { manager = undefined } = {}) {
   return { channel, created, manager };
 }
 
+// ── Étape suivante : la vidéo de création du compte ─────────────────────────
+const WARMUP_MARK = 'Programme de warmup';
+// Présent uniquement dans le nouveau message d'accueil (les anciens VAs qui
+// postent un reel ne doivent pas recevoir le warmup)
+const STEPS_MARK = 'Tes 3 étapes pour démarrer';
+
+function buildWarmupMessage(vaId, managerId) {
+  const mgr = managerId ? `<@${managerId}>` : 'ton manager';
+  return [
+    `🎥 Vidéo bien reçue <@${vaId}>, merci ! ${mgr} va la vérifier.`,
+    '',
+    `🔥 **${WARMUP_MARK} de ton compte : 24 à 48 h**`,
+    'Le but : qu\'Instagram voie ton compte comme celui d\'une vraie personne avant que tu commences à poster. '
+      + 'Pendant tout le warmup : **4G uniquement, jamais de Wi-Fi ni de VPN**.',
+    '',
+    '**📅 Jour 1 (0 → 24 h)**',
+    '• Ajoute une photo de profil et un nom, **sans lien dans la bio**',
+    '• Fais 2 à 3 sessions de 10-15 min dans la journée : scroll le fil et les reels, regarde des stories',
+    '• Like 10 à 20 posts/reels et abonne-toi à 5-10 comptes de ta niche, **étalés dans la journée**',
+    '• Ne poste rien et n\'envoie aucun DM',
+    '',
+    '**📅 Jour 2 (24 → 48 h)**',
+    '• Mêmes sessions de scroll, un peu plus longues',
+    '• Complète ta bio (toujours sans lien)',
+    '• Like et commente quelques posts, abonne-toi à 5-10 nouveaux comptes',
+    '',
+    '**❌ À éviter**',
+    '• Le Wi-Fi ou un VPN, même quelques minutes',
+    '• Les actions en rafale (pas plus de ~20 likes ou abonnements d\'affilée)',
+    '• Mettre un lien dans ta bio avant le feu vert de ton manager',
+    '',
+    `✅ **Au bout des 48 h**, préviens ${mgr} ici avec le @ de ton compte : il le valide, te donne ton lien et tu commences à poster.`,
+  ].join('\n');
+}
+
+// Vidéo jointe, ou lien vers une vidéo hébergée (fichier trop lourd)
+const VIDEO_EXT = /\.(mp4|mov|m4v|webm|3gp|mkv|avi)$/i;
+const VIDEO_HOSTS = /(drive\.google\.com|streamable\.com|dropbox\.com|wetransfer\.com|we\.tl|youtu\.?be|vimeo\.com|icloud\.com|imgur\.com|mega\.nz)/i;
+function hasVideo(message) {
+  return message.attachments.some(a => a.contentType?.startsWith('video/') || VIDEO_EXT.test(a.name ?? ''))
+    || VIDEO_HOSTS.test(message.content);
+}
+
+// Salons 1:1 où le warmup a déjà été envoyé (évite de relire l'historique)
+const warmupDone = new Set();
+
+async function maybeSendWarmup(message) {
+  const { channel, author } = message;
+  if (author.bot || !message.guild || warmupDone.has(channel.id)) return;
+  if (!channel.parent || !CATEGORY_PATTERN.test(channel.parent.name)) return;
+  if (!hasVideo(message)) return;
+
+  // Le message d'accueil du bot doit s'adresser à l'auteur de la vidéo
+  const history = await channel.messages.fetch({ limit: 100 });
+  const mine = history.filter(m => m.author.id === message.client.user.id);
+  if (mine.some(m => m.content.includes(WARMUP_MARK))) { warmupDone.add(channel.id); return; }
+  const welcome = mine.find(m => m.content.startsWith(`Hey <@${author.id}>`) && m.content.includes(STEPS_MARK));
+  if (!welcome) return;
+
+  const managerId = welcome.content.match(/Ton manager est <@!?(\d+)>/)?.[1] ?? null;
+  warmupDone.add(channel.id);
+  await channel.send({
+    content: buildWarmupMessage(author.id, managerId),
+    allowedMentions: { users: [author.id, ...(managerId ? [managerId] : [])] },
+  });
+  console.log(`[Onboarding] Warmup envoyé dans #${channel.name} (${author.tag})`);
+}
+
 // Évite un double envoi si Discord émet deux événements rapprochés
 const inProgress = new Set();
 
 function register(client) {
+  client.on('messageCreate', message => {
+    maybeSendWarmup(message).catch(err => console.error('[Onboarding] Erreur warmup :', err));
+  });
+
   client.on('guildMemberUpdate', async (oldMember, newMember) => {
     const role = newMember.guild.roles.cache.find(r => r.name === ROLE_NAME);
     if (!role) return;
@@ -242,4 +335,6 @@ function register(client) {
   });
 }
 
-module.exports = { register, onboard, buildMessage, refreshChannels, ROLE_NAME };
+module.exports = {
+  register, onboard, buildMessage, buildWarmupMessage, refreshChannels, hasVideo, ROLE_NAME,
+};

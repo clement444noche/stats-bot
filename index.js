@@ -500,7 +500,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 });
 
-// ── !onboarding-apercu : affiche le message de bienvenue ici, sans rien créer
+// ── !onboarding-apercu [warmup] : affiche le message de bienvenue (ou de warmup) ici, sans rien créer
 // ── !onboarding @VA [@Manager] : lance l'onboarding à la main (salon + message)
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
@@ -512,8 +512,11 @@ client.on(Events.MessageCreate, async (message) => {
     if (text.startsWith('!onboarding-apercu')) {
       const target = message.mentions.members.first() ?? message.member;
       await onboarding.refreshChannels(message.guild);
+      const warmup = /\bwarmup\b/i.test(text);
       return await message.channel.send({
-        content: onboarding.buildMessage(message.guild, target, message.member),
+        content: warmup
+          ? onboarding.buildWarmupMessage(target.id, message.member.id)
+          : onboarding.buildMessage(message.guild, target, message.member),
         allowedMentions: { parse: [] }, // aperçu : personne n'est notifié
       });
     }
