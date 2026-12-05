@@ -272,7 +272,7 @@ function buildWarmupMessage(vaId, managerId) {
     '• Trop de likes ou d\'abonnements',
     '• Poster, envoyer des DM ou mettre un lien dans ta bio avant le feu vert de ton manager',
     '',
-    `✅ **Au bout des 48 h**, préviens ${mgr} ici avec le @ de ton compte : il le valide, t'envoie ton drive et ton lien, et tu commences à poster.`,
+    `✅ **Au bout de 24 h / 48 h**, préviens ${mgr} ici avec le @ de ton compte : il le valide, t'envoie ton drive et ton lien, et tu commences à poster.`,
   ].join('\n');
 }
 
