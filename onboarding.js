@@ -28,7 +28,11 @@ const TRIAL_DAYS = 7;
 // donc on cite leur identifiant (lien cliquable même sans accès du bot).
 // Surcharge possible : ONBOARDING_CHANNEL_IDS="sop:123,formation:456"
 const GUIDE_IDS = {
-  // REMPLIR: identifiants des salons
+  sop: '1499104802645344286',
+  formation: '1499104297697411222',
+  remuneration: '1543596717931368558',
+  preuvedepaiement: '1541409219587215410',
+  infosurgentes: '1498799395943088362',
 };
 for (const pair of (process.env.ONBOARDING_CHANNEL_IDS || '').split(',')) {
   const [k, id] = pair.split(':').map(x => x?.trim());
@@ -291,14 +295,19 @@ async function onboard(member, { manager = undefined } = {}) {
     });
     created = true;
 
-    // Accès du VA : uniquement des permissions que le bot possède lui-même
-    // (Discord refuse qu'un bot accorde une permission qu'il n'a pas)
+  }
+
+  // Accès du VA (aussi pour un salon déjà créé mais resté sans lui) :
+  // uniquement des permissions que le bot possède lui-même (Discord refuse
+  // qu'un bot accorde une permission qu'il n'a pas)
+  if (!channel.permissionOverwrites.cache.has(member.id)) {
     const F = PermissionsBitField.Flags;
     const botPerms = guild.members.me.permissions;
     const wanted = [F.ViewChannel, F.SendMessages, F.ReadMessageHistory, F.EmbedLinks, F.AttachFiles, F.AddReactions];
     const allow = Object.fromEntries(wanted.filter(p => botPerms.has(p))
       .map(p => [Object.keys(F).find(k => F[k] === p), true]));
-    await channel.permissionOverwrites.create(member.id, allow, { reason, type: OverwriteType.Member });
+    await channel.permissionOverwrites.create(member.id, allow,
+      { reason: `Onboarding de ${member.user.tag} (rôle ${ROLE_NAME})`, type: OverwriteType.Member });
   }
 
   await channel.send({
