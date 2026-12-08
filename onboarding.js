@@ -15,9 +15,11 @@ const {
 
 const ROLE_NAME = process.env.ONBOARDING_ROLE_NAME || 'VA Insta';
 const AGENCY = process.env.AGENCY_NAME || 'Aura Hub';
-// « Canaux 1:1 VA (Carl) », « Canaux 1:1 (Hermes) » (pas Twitter ni Manageur)
-const CATEGORY_PATTERN = /^canaux 1:1 (va )?\(/i;
-const managerOf = cat => cat.name.match(/\(([^)]*)\)/)?.[1] ?? '';
+// « Canaux 1:1 VA (Carl) », « Canaux 1:1 (Hermes) », « Canaux 1:1 Nael »…
+// (pas « Canaux 1:1 Manageur » ni les catégories Twitter)
+const CATEGORY_PATTERN = /^canaux 1:1 (?!.*(twitter|manag))/i;
+const managerOf = cat => cat.name.match(/\(([^)]*)\)/)?.[1]
+  ?? cat.name.replace(/^canaux 1:1\s*(va\s*)?/i, '');
 const FLAG = '🏁';
 const TRIAL_DAYS = 7;
 
@@ -97,20 +99,53 @@ function findCeos(guild) {
 }
 
 // Qui a donné le rôle ? (journal d'audit, il faut la permission
-// « Voir les logs du serveur »). null si introuvable.
-async function findManager(member, role) {
-  try {
-    const logs = await member.guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 10 });
-    const entry = logs.entries.find(e =>
-      e.target?.id === member.id
-      && Date.now() - e.createdTimestamp < 60_000
-      && e.changes.some(c => c.key === '$add' && c.new?.some(r => r.id === role.id)));
-    if (!entry?.executor || entry.executor.bot) return null;
-    return await member.guild.members.fetch(entry.executor.id).catch(() => null);
-  } catch (err) {
-    console.warn('[Onboarding] Journal d\'audit illisible :', err.message);
-    return null;
+// « Voir les logs du serveur »). L'entrée arrive parfois quelques secondes
+// après l'événement : jusqu'à 4 essais. null si introuvable.
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function managerFromAudit(member, role) {
+  for (let i = 0; i < 4; i++) {
+    if (i) await sleep(2500);
+    try {
+      const logs = await member.guild.fetchAuditLogs({ type: AuditLogEvent.MemberRoleUpdate, limit: 25 });
+      const entry = logs.entries.find(e =>
+        e.target?.id === member.id
+        && Date.now() - e.createdTimestamp < 10 * 60_000
+        && e.changes.some(c => c.key === '$add' && c.new?.some(r => r.id === role.id)));
+      if (entry) {
+        // Rôle donné par un bot ou par le VA lui-même (accueil Discord) : inutilisable
+        if (!entry.executor || entry.executor.bot || entry.executor.id === member.id) return null;
+        return await member.guild.members.fetch(entry.executor.id).catch(() => null);
+      }
+    } catch (err) {
+      console.warn('[Onboarding] Journal d\'audit illisible :', err.message);
+      return null;
+    }
   }
+  return null;
+}
+
+// Plan B : qui a invité le VA ? (message d'InviteLogger dans #arrivées :
+// « @VA just joined. They were invited by naeljordan34 … »)
+async function managerFromInvite(member) {
+  const ch = member.guild.channels.cache.find(c => c.isTextBased?.() && normalize(c.name) === 'arrivees');
+  if (!ch) return null;
+  const msgs = await ch.messages.fetch({ limit: 100 }).catch(() => null);
+  const m = msgs?.find(x => x.content.includes(`<@${member.id}>`) && /invited by/i.test(x.content))
+    ?? msgs?.find(x => x.embeds.some(e => `${e.description ?? ''}`.includes(member.id) && /invited by/i.test(e.description ?? '')));
+  const text = m ? `${m.content} ${m.embeds.map(e => e.description ?? '').join(' ')}` : '';
+  const inviter = text.match(/invited by\s+\**([^\s*]+)/i)?.[1];
+  if (!inviter) return null;
+  const key = normalize(inviter);
+  return member.guild.members.cache.find(x => !x.user.bot
+    && [x.user.username, x.displayName, x.user.globalName].some(n => normalize(n) === key)) ?? null;
+}
+
+async function findManager(member, role) {
+  const fromAudit = await managerFromAudit(member, role);
+  if (fromAudit && pickCategory(member.guild, fromAudit)) return { manager: fromAudit, via: 'journal d\'audit' };
+  const fromInvite = await managerFromInvite(member).catch(() => null);
+  if (fromInvite && pickCategory(member.guild, fromInvite)) return { manager: fromInvite, via: 'invitation' };
+  return { manager: fromAudit ?? fromInvite ?? null, via: fromAudit ? 'journal d\'audit' : fromInvite ? 'invitation' : null };
 }
 
 // Catégorie du manager (« Canaux 1:1 VA (Carl) ») ; null si aucune
@@ -119,19 +154,38 @@ function pickCategory(guild, manager) {
   // Pseudo du manager + son rôle « Manager VA Insta Carl » → « carl »
   const fromRoles = manager.roles.cache
     .map(r => r.name.match(/^manager va insta (.+)$/i)?.[1]).filter(Boolean);
+  // Sans les « h » : « Nahel » et « Nael » désignent la même personne
+  const loose = x => normalize(x).replace(/h/g, '');
   const names = [manager.displayName, manager.user.username, manager.user.globalName, ...fromRoles]
-    .map(normalize).filter(n => n.length >= 3);
+    .map(loose).filter(n => n.length >= 3);
   return guild.channels.cache.find(c => {
     if (c.type !== ChannelType.GuildCategory || !CATEGORY_PATTERN.test(c.name)) return false;
-    const n = normalize(managerOf(c));
+    const n = loose(managerOf(c));
     return n.length >= 3 && names.some(x => x.includes(n) || n.includes(x));
   }) ?? null;
 }
 
-// Prévient les managers quand le bot ne sait pas où créer le salon
+// Prévient les managers quand l'onboarding échoue (#chat-commun-manager,
+// sinon le salon compta du bot)
 async function alertManagers(guild, text) {
-  const ch = guild.channels.cache.find(c => c.type === ChannelType.GuildText && normalize(c.name) === 'chatcommunmanager');
-  if (ch) await ch.send({ content: text, allowedMentions: { parse: [] } }).catch(() => {});
+  const targets = [
+    guild.channels.cache.find(c => c.type === ChannelType.GuildText && normalize(c.name) === 'chatcommunmanager'),
+    process.env.COMPTA_CHANNEL_ID && guild.channels.cache.get(process.env.COMPTA_CHANNEL_ID),
+  ].filter(Boolean);
+  for (const ch of targets) {
+    try { await ch.send({ content: text, allowedMentions: { parse: [] } }); return; } catch (err) {
+      console.warn(`[Onboarding] Alerte impossible dans #${ch.name} :`, err.message);
+    }
+  }
+  console.error('[Onboarding] Alerte non envoyée :', text);
+}
+
+// Permissions qui manquent au bot pour créer un salon dans la catégorie
+function missingPerms(category) {
+  const F = PermissionsBitField.Flags;
+  const perms = category.permissionsFor(category.guild.members.me);
+  const need = { ViewChannel: 'Voir les salons', ManageChannels: 'Gérer les salons', ManageRoles: 'Gérer les permissions', SendMessages: 'Envoyer des messages' };
+  return Object.entries(need).filter(([k]) => !perms?.has(F[k])).map(([, v]) => v);
 }
 
 // Salon 1:1 déjà existant pour ce VA (nom ou accès perso)
@@ -140,6 +194,10 @@ function findExistingChannel(guild, member) {
   return guild.channels.cache.find(c => {
     if (c.type !== ChannelType.GuildText || !c.parent || !CATEGORY_PATTERN.test(c.parent.name)) return false;
     if (c.permissionOverwrites.cache.has(member.id)) return true;
+    // Même nom mais ancien VA parti (🚪) ou salon réservé à quelqu'un d'autre
+    if (c.name.includes('🚪')) return false;
+    if (c.permissionOverwrites.cache.some(o => o.type === OverwriteType.Member && o.id !== member.id
+      && o.id !== guild.members.me.id)) return false;
     const base = channelBase(c.name);
     return base === name || base.startsWith(`${name}-`);
   }) ?? null;
@@ -199,7 +257,8 @@ async function onboard(member, { manager = undefined } = {}) {
   const guild = member.guild;
   await refreshChannels(guild);
   const role = guild.roles.cache.find(r => r.name === ROLE_NAME);
-  if (manager === undefined) manager = role ? await findManager(member, role) : null;
+  let via = 'commande';
+  if (manager === undefined) ({ manager, via } = role ? await findManager(member, role) : { manager: null, via: null });
 
   let channel = findExistingChannel(guild, member);
   let created = false;
@@ -207,8 +266,8 @@ async function onboard(member, { manager = undefined } = {}) {
   if (!channel) {
     const category = pickCategory(guild, manager);
     if (!category) {
-      const who = manager ? `**${manager.displayName}** n'a pas de catégorie « Canaux 1:1 » à son nom`
-        : "je n'ai pas trouvé qui a donné le rôle";
+      const who = manager ? `**${manager.displayName}** (trouvé via ${via}) n'a pas de catégorie « Canaux 1:1 » à son nom`
+        : "le bot n'a pas trouvé qui a donné le rôle (ni dans le journal d'audit, ni dans #arrivées)";
       await alertManagers(guild, `⚠️ Rôle « ${ROLE_NAME} » donné à <@${member.id}>, mais ${who}. `
         + `Un admin peut lancer \`!onboarding @${member.displayName} @Manager\` pour créer son salon et envoyer le message.`);
       throw new Error(manager ? `pas de catégorie 1:1 pour ${manager.displayName}` : 'manager introuvable');
@@ -216,6 +275,13 @@ async function onboard(member, { manager = undefined } = {}) {
 
     // Sans permissionOverwrites, Discord synchronise le salon avec la
     // catégorie (mêmes accès managers/CEO) ; il est ajouté en bas
+    const missing = missingPerms(category);
+    if (missing.length) {
+      await alertManagers(guild, `⚠️ Rôle « ${ROLE_NAME} » donné à <@${member.id}>, mais le bot n'a pas ces droits dans « ${category.name} » : `
+        + `**${missing.join(', ')}**. Ajoute le rôle Track Clics à la catégorie avec ces permissions, puis lance \`!onboarding @${member.displayName} @Manager\`.`);
+      throw new Error(`droits manquants dans ${category.name} : ${missing.join(', ')}`);
+    }
+
     const reason = `Onboarding de ${member.user.tag} (rôle ${ROLE_NAME})`;
     channel = await guild.channels.create({
       name: `${FLAG}${slug(member.displayName)}-${trialEndLabel()}`,
@@ -239,7 +305,7 @@ async function onboard(member, { manager = undefined } = {}) {
     content: buildMessage(guild, member, manager),
     allowedMentions: { parse: ['users'] },
   });
-  return { channel, created, manager };
+  return { channel, created, manager, via };
 }
 
 // ── Étape suivante : la vidéo de création du compte ─────────────────────────
@@ -309,6 +375,30 @@ async function maybeSendWarmup(message) {
   console.log(`[Onboarding] Warmup envoyé dans #${channel.name} (${author.tag})`);
 }
 
+// !onboarding-diag @VA [@Manager] : ce que le bot voit, sans rien créer
+async function diagnose(guild, member, forcedManager) {
+  await refreshChannels(guild);
+  const role = guild.roles.cache.find(r => r.name === ROLE_NAME);
+  const lines = [`🔎 **Diagnostic onboarding de ${member.displayName}**`];
+  lines.push(role ? `• Rôle « ${ROLE_NAME} » : ${member.roles.cache.has(role.id) ? 'oui' : '**non**'}` : `• ❌ Rôle « ${ROLE_NAME} » introuvable sur le serveur`);
+  const audit = role ? await managerFromAudit(member, role) : null;
+  lines.push(`• Journal d'audit (10 dernières min) : ${audit ? audit.displayName : 'rien d\'utilisable'}`);
+  const invite = await managerFromInvite(member).catch(() => null);
+  lines.push(`• Invitation (#arrivées) : ${invite ? invite.displayName : 'rien'}`);
+  const manager = forcedManager ?? audit ?? invite;
+  const cats = guild.channels.cache.filter(c => c.type === ChannelType.GuildCategory && CATEGORY_PATTERN.test(c.name));
+  lines.push(`• Catégories 1:1 reconnues : ${cats.map(c => `« ${c.name} »`).join(', ') || '**aucune**'}`);
+  const cat = manager ? pickCategory(guild, manager) : null;
+  lines.push(`• Manager retenu : ${manager ? manager.displayName : '**aucun**'} → catégorie : ${cat ? `« ${cat.name} »` : '**aucune**'}`);
+  if (cat) {
+    const miss = missingPerms(cat);
+    lines.push(`• Droits du bot dans cette catégorie : ${miss.length ? `**il manque ${miss.join(', ')}**` : 'OK'}`);
+  }
+  const existing = findExistingChannel(guild, member);
+  lines.push(`• Salon existant : ${existing ? `<#${existing.id}>` : 'aucun (il sera créé)'}`);
+  return lines.join('\n');
+}
+
 // Évite un double envoi si Discord émet deux événements rapprochés
 const inProgress = new Set();
 
@@ -325,11 +415,16 @@ function register(client) {
 
     inProgress.add(newMember.id);
     try {
-      const { channel, created, manager } = await onboard(newMember);
+      const { channel, created, manager, via } = await onboard(newMember);
       console.log(`[Onboarding] ${newMember.user.tag} → #${channel.name}`
-        + `${created ? ' (créé)' : ' (existant)'}, manager : ${manager?.displayName ?? 'inconnu'}`);
+        + `${created ? ' (créé)' : ' (existant)'}, manager : ${manager?.displayName ?? 'inconnu'} (${via})`);
     } catch (err) {
       console.error(`[Onboarding] Erreur pour ${newMember.user.tag} :`, err);
+      // Les cas prévus ont déjà leur alerte ; les autres (Discord refuse…) aussi
+      if (!/^(pas de catégorie|manager introuvable|droits manquants)/.test(err.message)) {
+        await alertManagers(newMember.guild, `⚠️ Onboarding de <@${newMember.id}> en échec : \`${err.message}\`. `
+          + `Un admin peut relancer avec \`!onboarding @${newMember.displayName} @Manager\`.`);
+      }
     } finally {
       setTimeout(() => inProgress.delete(newMember.id), 30_000);
     }
@@ -337,5 +432,5 @@ function register(client) {
 }
 
 module.exports = {
-  register, onboard, buildMessage, buildWarmupMessage, refreshChannels, hasVideo, ROLE_NAME,
+  register, onboard, diagnose, buildMessage, buildWarmupMessage, refreshChannels, hasVideo, ROLE_NAME,
 };

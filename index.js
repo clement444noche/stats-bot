@@ -502,6 +502,7 @@ client.on(Events.MessageCreate, async (message) => {
 
 // ── !onboarding-apercu [warmup] : affiche le message de bienvenue (ou de warmup) ici, sans rien créer
 // ── !onboarding @VA [@Manager] : lance l'onboarding à la main (salon + message)
+// ── !onboarding-diag @VA [@Manager] : explique ce qui bloque, sans rien créer
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot || !message.guild) return;
   const text = message.content.trim();
@@ -519,6 +520,13 @@ client.on(Events.MessageCreate, async (message) => {
           : onboarding.buildMessage(message.guild, target, message.member),
         allowedMentions: { parse: [] }, // aperçu : personne n'est notifié
       });
+    }
+    if (text.startsWith('!onboarding-diag')) {
+      const dIds = [...text.matchAll(/<@!?(\d+)>/g)].map(m => m[1]);
+      const who = dIds[0] && message.mentions.members.get(dIds[0]);
+      if (!who) return message.reply('Mentionne le VA, par exemple : `!onboarding-diag @James` (ajoute `@Manager` pour tester un manager précis)');
+      const forced = dIds[1] ? message.mentions.members.get(dIds[1]) : null;
+      return await message.reply({ content: await onboarding.diagnose(message.guild, who, forced), allowedMentions: { parse: [] } });
     }
     // !onboarding @VA [@Manager] : mentions dans l'ordre du message
     const ids = [...text.matchAll(/<@!?(\d+)>/g)].map(m => m[1]);
