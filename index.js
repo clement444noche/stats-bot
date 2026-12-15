@@ -299,12 +299,37 @@ function gmsInstaDaily() {
   return gmsInstaEntries([[yesterday, yesterday], [monday, yesterday]], ([day, week]) => ({ day, week, days }));
 }
 
+// Un VA = un lien, mais pendant la migration il peut en avoir un sur GAML et un
+// sur GMS : on additionne ses clics filtrés AVANT le coefficient et la prime.
+// clicks : nombre, ou { day, week, days } (rapport quotidien). Une erreur sur un
+// des liens met le VA entier en erreur. Les liens sans VA restent séparés.
+function mergeByVA(entries) {
+  const merged = new Map();
+  const out = [];
+  for (const e of entries) {
+    if (!e.va) { out.push(e); continue; }
+    // Même VA même si la casse ou les accents diffèrent entre GAML et GMS
+    const key = e.va.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const cur = merged.get(key);
+    if (!cur) { const copy = { ...e }; merged.set(key, copy); out.push(copy); continue; }
+    if (cur.clicks === null || e.clicks === null) {
+      cur.clicks = null;
+      cur.reason = cur.reason ?? e.reason;
+    } else if (typeof cur.clicks === 'number') {
+      cur.clicks += e.clicks;
+    } else {
+      cur.clicks = { day: cur.clicks.day + e.clicks.day, week: cur.clicks.week + e.clicks.week, days: cur.clicks.days };
+    }
+  }
+  return out;
+}
+
 async function sendGamlReport(client) {
   const links = await gaml.getLinks();
-  const raw = [
+  const raw = mergeByVA([
     ...await collectClicks(links, l => gaml.getYesterdayAndWeekClicks(l.id), 'GAML'),
     ...await gmsInstaDaily(),
-  ];
+  ]);
   // Coeff choisi lien par lien avec le RYTHME de la semaine en cours (cumul
   // ramené à 7 jours) : stable toute la semaine pour un VA régulier, et égal
   // au coeff du vrai total le dimanche (rapport du lundi = simulation Excel)
@@ -337,10 +362,10 @@ function frDate(iso) {
 async function getLastWeekEntries() {
   const week = gaml.lastWeek();
   const links = await gaml.getLinks();
-  const entries = [
+  const entries = mergeByVA([
     ...await collectClicks(links, l => gaml.getLastWeekClicks(l.id, week), 'Compta'),
     ...await gmsInstaEntries([[week.from, week.to]], ([clicks]) => clicks),
-  ];
+  ]);
   return { week, entries };
 }
 
@@ -512,7 +537,7 @@ client.on(Events.MessageCreate, async (message) => {
     const week = gaml.lastWeek();
     await message.reply(`⏳ Vérification de ${name} (${links.length} lien${links.length > 1 ? 's' : ''}, ≈ ${links.length * 10} s)...`);
 
-    let primeTotal = 0;
+    let clicksTotal = 0;
     for (const link of links) {
       if (link.gms) {
         // Lien GetMySocial : visites et clics pays par jour (pas de détail par pays)
@@ -522,7 +547,7 @@ client.on(Events.MessageCreate, async (message) => {
         }
         const clicks = days.reduce((s, d) => s + d.target, 0);
         const prime = primeCents(clicks);
-        primeTotal += prime;
+        clicksTotal += clicks;
         const out = `${name} — lien GetMySocial ${link.label} — semaine du ${frDate(week.from)} au ${frDate(week.to)}\n\n`
           + `jour       | visites | clics pays\n`
           + days.map(d => `${d.date} | ${String(d.total).padStart(7)} | ${d.target}`).join('\n')
@@ -536,7 +561,7 @@ client.on(Events.MessageCreate, async (message) => {
       const sum = f => days.reduce((s, d) => s + f(d), 0);
       const clicks = sum(d => d.target);
       const prime = primeCents(clicks);
-      primeTotal += prime;
+      clicksTotal += clicks;
 
       const COLS = ['US', 'UK', 'CA', 'AU', 'NZ', 'IE'];
       const row = (date, total, c, target) =>
@@ -552,7 +577,13 @@ client.on(Events.MessageCreate, async (message) => {
         + `= ${retainedClicks(clicks)} retenus → ${dollars(prime)}`;
       await message.channel.send('```\n' + out.slice(0, 1900) + '\n```');
     }
-    if (links.length > 1) await message.channel.send(`💵 **Prime totale de ${name} : ${dollars(primeTotal)}**`);
+    // Plusieurs liens (GAML + GMS pendant la migration) : clics additionnés,
+    // puis un seul coefficient et une seule prime, comme dans la compta
+    if (links.length > 1) {
+      await message.channel.send(`💵 **${name} : ${clicksTotal} clics au total × ${coefOf(clicksTotal)} % `
+        + `= ${retainedClicks(clicksTotal)} retenus → prime ${dollars(primeCents(clicksTotal))}** `
+        + '_(prime calculée sur l\'addition des liens, c\'est celle de la compta)_');
+    }
   } catch (err) {
     console.error('[!compta-verif] Erreur:', err);
     await message.reply(`❌ Erreur : \`${err.message}\``);
