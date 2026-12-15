@@ -1,6 +1,7 @@
 // =============================================
 //   index.js — Bot Discord : rapports quotidiens des clics
-//   GetAllMyLinks (VAs Insta) et GetMySocial (VAs Twitter)
+//   GetAllMyLinks + GetMySocial équipe « Instagram » (VAs Insta)
+//   et GetMySocial équipe « Manager twitter » (VAs Twitter)
 // =============================================
 
 require('dotenv').config();
@@ -269,9 +270,41 @@ async function collectClicks(links, getClicks, tag) {
 }
 
 // ── Rapport GetAllMyLinks (VAs Insta) → salon #clics ─────────────────────────
+// ── Liens Insta passés sur GetMySocial (équipe « Instagram ») ──────────────
+// Un appel par période pour toute l'équipe. En cas d'erreur, chaque lien est
+// affiché en erreur (jamais de chiffre partiel), comme pour GAML.
+async function gmsInstaEntries(periods, toClicks) {
+  let links;
+  try {
+    links = await gms.getTeamLinks('insta');
+  } catch (err) {
+    console.error('[GMS Insta] Liens illisibles:', err.message);
+    return [{ va: '⚠️ Liens Insta GetMySocial', clicks: null, reason: errorReason(err) }];
+  }
+  try {
+    const maps = [];
+    for (const [from, to] of periods) maps.push(await gms.getTeamTargetClicks('insta', from, to));
+    return links.map(l => ({ va: l.va, clicks: toClicks(maps.map(m => m.get(gms.bareId(l.id)) ?? 0)) }));
+  } catch (err) {
+    console.error('[GMS Insta] Stats illisibles:', err.message);
+    return links.map(l => ({ va: l.va, clicks: null, reason: errorReason(err) }));
+  }
+}
+
+// Veille + cumul de la semaine (lundi → veille), même format que GAML
+function gmsInstaDaily() {
+  const yesterday = gaml.shiftDate(gaml.todayParis(), -1);
+  const monday = gaml.mondayOf(yesterday);
+  const days = Math.round((Date.parse(yesterday) - Date.parse(monday)) / 86400000) + 1;
+  return gmsInstaEntries([[yesterday, yesterday], [monday, yesterday]], ([day, week]) => ({ day, week, days }));
+}
+
 async function sendGamlReport(client) {
   const links = await gaml.getLinks();
-  const raw = await collectClicks(links, l => gaml.getYesterdayAndWeekClicks(l.id), 'GAML');
+  const raw = [
+    ...await collectClicks(links, l => gaml.getYesterdayAndWeekClicks(l.id), 'GAML'),
+    ...await gmsInstaDaily(),
+  ];
   // Coeff choisi lien par lien avec le RYTHME de la semaine en cours (cumul
   // ramené à 7 jours) : stable toute la semaine pour un VA régulier, et égal
   // au coeff du vrai total le dimanche (rapport du lundi = simulation Excel)
@@ -304,7 +337,10 @@ function frDate(iso) {
 async function getLastWeekEntries() {
   const week = gaml.lastWeek();
   const links = await gaml.getLinks();
-  const entries = await collectClicks(links, l => gaml.getLastWeekClicks(l.id, week), 'Compta');
+  const entries = [
+    ...await collectClicks(links, l => gaml.getLastWeekClicks(l.id, week), 'Compta'),
+    ...await gmsInstaEntries([[week.from, week.to]], ([clicks]) => clicks),
+  ];
   return { week, entries };
 }
 
@@ -359,7 +395,8 @@ async function runPastilles(client, dryRun) {
 
 // ── Rapport GetMySocial (VAs Twitter) → salon Twitter ───────────────────────
 async function sendGmsReport(client) {
-  const links = await gms.getLinks();
+  // Uniquement l'équipe « Manager twitter » (les liens Insta sont aussi sur GMS)
+  const links = await gms.getLinksOfTeam('twitter');
   // Uniquement les clics venant des US, du UK, d'Australie et du Canada
   const clicks = await gms.getYesterdayTargetClicks(links.map(l => l.id));
   // null = erreur GetMySocial pour ce lien (affichée « ❌ erreur »)
@@ -370,7 +407,7 @@ async function sendGmsReport(client) {
 
 // ── Point du jour Twitter (12h, 17h, 22h) : clics depuis minuit ─────────────
 async function sendGmsTodayReport(client) {
-  const links = await gms.getLinks();
+  const links = await gms.getLinksOfTeam('twitter');
   const clicks = await gms.getTodayTargetClicks(links.map(l => l.id));
   const entries = links.map(l => ({ va: l.va, clicks: clicks.get(l.id) ?? null }));
   const now = new Date();
@@ -465,7 +502,11 @@ client.on(Events.MessageCreate, async (message) => {
   if (!name) return message.reply('Écris le nom du VA après la commande, par exemple : `!compta-verif Mickael`');
 
   try {
-    const links = (await gaml.getLinks()).filter(l => (l.va ?? '').toLowerCase() === name.toLowerCase());
+    const same = l => (l.va ?? '').toLowerCase() === name.toLowerCase();
+    const links = (await gaml.getLinks()).filter(same);
+    const gmsLinks = (await gms.getTeamLinks('insta').catch(() => [])).filter(same)
+      .map(l => ({ ...l, gms: true }));
+    links.push(...gmsLinks);
     if (!links.length) return message.reply(`❌ Aucun lien actif avec la note « ${name} ».`);
 
     const week = gaml.lastWeek();
@@ -473,6 +514,24 @@ client.on(Events.MessageCreate, async (message) => {
 
     let primeTotal = 0;
     for (const link of links) {
+      if (link.gms) {
+        // Lien GetMySocial : visites et clics pays par jour (pas de détail par pays)
+        const days = [];
+        for (let date = week.from; date <= week.to; date = gaml.shiftDate(date, 1)) {
+          days.push({ date, ...(await gms.getLinkDayClicks(link.id, date)) });
+        }
+        const clicks = days.reduce((s, d) => s + d.target, 0);
+        const prime = primeCents(clicks);
+        primeTotal += prime;
+        const out = `${name} — lien GetMySocial ${link.label} — semaine du ${frDate(week.from)} au ${frDate(week.to)}\n\n`
+          + `jour       | visites | clics pays\n`
+          + days.map(d => `${d.date} | ${String(d.total).padStart(7)} | ${d.target}`).join('\n')
+          + `\nTOTAL      | ${String(days.reduce((s, d) => s + d.total, 0)).padStart(7)} | ${clicks}`
+          + `\n\nPrime de ce lien : ${clicks} clics × ${coefOf(clicks)} % `
+          + `= ${retainedClicks(clicks)} retenus → ${dollars(prime)}`;
+        await message.channel.send('```\n' + out.slice(0, 1900) + '\n```');
+        continue;
+      }
       const days = await gaml.getLastWeekDetail(link.id, week);
       const sum = f => days.reduce((s, d) => s + f(d), 0);
       const clicks = sum(d => d.target);

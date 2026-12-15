@@ -202,7 +202,112 @@ function getTodayTargetClicks(linkIds) {
   return getTargetClicks(linkIds, { timeframe: 'today', timezone: TIMEZONE });
 }
 
+// ── API REST v3 (équipes et stats par équipe) ──────────────────────────────
+// Même clé que le MCP. Doc : https://getmysocial.com/docs (openapi-v3.json)
+const REST_URL = 'https://api.getmysocial.com';
+
+async function restGet(path, params = {}) {
+  if (!apiKey()) throw new Error('GMS_API_KEY non défini sur Railway.');
+  const url = new URL(path, REST_URL);
+  for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== null) url.searchParams.set(k, v);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${apiKey()}`, Accept: 'application/json' } });
+    if (res.status === 429 && attempt < 3) {
+      const wait = Math.min(Number(res.headers.get('retry-after')) || 5, 60);
+      await new Promise(r => setTimeout(r, wait * 1000));
+      continue;
+    }
+    const text = await res.text();
+    if (!res.ok) throw new Error(`GMS ${res.status} ${path} : ${text.slice(0, 200)}`);
+    return text ? JSON.parse(text) : null;
+  }
+}
+
+// Toutes les pages d'une liste v3 ({ data, has_more, next_cursor })
+async function restList(path, params = {}) {
+  const items = [];
+  let cursor;
+  for (let page = 0; page < 50; page++) {
+    const data = await restGet(path, { ...params, limit: 100, cursor });
+    items.push(...(data?.data ?? []));
+    if (!data?.has_more || !data?.next_cursor) break;
+    cursor = data.next_cursor;
+  }
+  return items;
+}
+
+// Équipes GMS : les liens Insta sont dans l'équipe « Instagram », ceux de
+// Twitter dans « Manager twitter » (le domaine ne suffit pas : des liens Insta
+// sont encore sur heresmy.social). Noms modifiables sur Railway.
+const TEAMS = {
+  insta: () => process.env.GMS_INSTA_TEAM || 'Instagram',
+  twitter: () => process.env.GMS_TWITTER_TEAM || 'Manager twitter',
+};
+
+const norm = s => String(s ?? '').trim().toLowerCase();
+// « lnk_<24 hex> » ou « <24 hex> » → « <24 hex> » (comparaison MCP / REST)
+const bareId = id => String(id ?? '').replace(/^[a-z]+_/i, '').toLowerCase();
+
+async function getTeamId(kind) {
+  const name = TEAMS[kind]();
+  const teams = await restList('/v3/teams');
+  const team = teams.find(t => norm(t.name) === norm(name));
+  if (!team) {
+    throw new Error(`équipe GMS « ${name} » introuvable (équipes : ${teams.map(t => t.name).join(', ') || 'aucune'})`);
+  }
+  return team.id;
+}
+
+// Liens actifs d'une équipe : [{ id, va, label }]
+async function getTeamLinks(kind) {
+  const teamId = await getTeamId(kind);
+  const links = await restList('/v3/links', { team_id: teamId });
+  return links
+    .filter(l => !l.status || l.status === 'active')
+    .map(l => ({
+      id: l.id,
+      va: l.display_name?.trim() || l.notes?.trim() || null,
+      label: l.shortcode || l.id,
+    }));
+}
+
+// Liens MCP (rapport Twitter) limités à une équipe
+async function getLinksOfTeam(kind) {
+  const ids = new Set((await getTeamLinks(kind)).map(l => bareId(l.id)));
+  return (await getLinks()).filter(l => ids.has(bareId(l.id)));
+}
+
+// Clics des pays ciblés de chaque lien d'une équipe, du start au end inclus
+// (heure de Paris) : un seul appel pour toute l'équipe → Map(id lien → clics)
+const REST_COUNTRIES = 'US,GB,CA,AU,NZ,IE';
+async function getTeamTargetClicks(kind, start, end) {
+  const teamId = await getTeamId(kind);
+  const rows = await restList('/v3/analytics/links', {
+    team_id: teamId,
+    timeframe_type: 'custom',
+    start_date: start,
+    end_date: end,
+    timezone: TIMEZONE,
+    country: REST_COUNTRIES,
+  });
+  const result = new Map();
+  for (const r of rows) result.set(bareId(r.key), clicksOf(r) ?? 0);
+  return result;
+}
+
+// Clics d'UN lien sur une journée : pays ciblés et toutes visites (!compta-verif)
+async function getLinkDayClicks(linkId, date) {
+  const base = { link_id: linkId, timeframe_type: 'custom', start_date: date, end_date: date, timezone: TIMEZONE };
+  const [all, target] = await Promise.all([
+    restGet('/v3/analytics/links', base),
+    restGet('/v3/analytics/links', { ...base, country: REST_COUNTRIES }),
+  ]);
+  const pick = d => clicksOf((d?.data ?? []).find(r => bareId(r.key) === bareId(linkId))) ?? 0;
+  return { total: pick(all), target: pick(target) };
+}
+
 module.exports = {
   connect, listTools, callTool, getLinks, getYesterdayClicks, getClicks,
   getYesterdayTargetClicks, getTodayTargetClicks, yesterdayParams, daysAgo, TIMEZONE,
+  getTeamLinks, getLinksOfTeam, getTeamTargetClicks, getLinkDayClicks, bareId, TEAMS,
 };

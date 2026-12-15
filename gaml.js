@@ -221,4 +221,5 @@ async function getLastWeekDetail(linkId, week = lastWeek()) {
 
 module.exports = {
   getLinks, getYesterdayClicks, getYesterdayAndWeekClicks, getLastWeekClicks, getLastWeekDetail, lastWeek,
+  shiftDate, todayParis, mondayOf,
 };
